@@ -44,7 +44,8 @@ function evaluate_H₀(
         glacier_id::Integer
 )
     glacier_id_symbol = Symbol("$(glacier_id)")
-    H₀ = deepcopy(θ.IC[glacier_id_symbol]) .* H₀_scale(glacier)
+    θ_ic = θ.IC[glacier_id_symbol]::AbstractMatrix{eltype(θ)}
+    H₀ = deepcopy(θ_ic) .* H₀_scale(glacier)
     H₀ = @match filter begin
         :identity => H₀
         :softplus => log.(1 .+ exp.(H₀))
@@ -52,8 +53,7 @@ function evaluate_H₀(
     end
     # Apply mask. Written as a product rather than a masked write because
     # `InitialThicknessRegularization` calls this inside the loss, so it has to be
-    # differentiable, and Zygote refuses the `copyto!` that indexing with the mask creates.
-    # `mask` is true on the no-ice cells, so the complement is what survives.
+    # differentiable. `mask` is true on the no-ice cells, so the complement is what survives.
     return H₀ .* .!glacier.mask
 end
 
@@ -119,9 +119,8 @@ values following I. Zang, "A smoothing-out technique for min—max optimization"
   - `β::Real`: (optional) Parameter controlling the transition zone width. Default is 2.0.
 """
 function σ_zang(x; β = 2.0)
-    # All the branches must return the same float type, also for Dual numbers under Zygote.
-    # Otherwise the state becomes a `Matrix{Real}`, ROCK2 fails with an `InexactError` and
-    # Zygote gives no gradient for θ.IC.
+    # All branches must return the same concrete float type (also under AD/Dual numbers).
+    # Otherwise the state widens to `Matrix{Real}` and ROCK2 fails with an `InexactError`.
     fx = float(x)
     βf = oftype(fx, β)
     if fx < -βf / 2

@@ -30,14 +30,15 @@ for the computation of the gradients with respect to the model parameters.
   - `operator_reverse::Function`: The reverse-mode (VJP) of the operator (e.g., `VJP_λ_∂∇²a_∂a`).
   - `distance::Integer`: The distance parameter controlling the extent of regularization.
 """
-struct TikhonovRegularization{I <: Integer} <: AbstractSimpleRegularization
-    operator_forward::Function
-    operator_reverse::Function
+struct TikhonovRegularization{I <: Integer, F, R} <: AbstractSimpleRegularization
+    operator_forward::F
+    operator_reverse::R
     distance::I
 
     function TikhonovRegularization(; operator = :laplacian, distance = 3)
         if operator == :laplacian
-            return new{typeof(distance)}(∇², VJP_λ_∂∇²a_∂a, distance)
+            return new{typeof(distance), typeof(∇²), typeof(VJP_λ_∂∇²a_∂a)}(
+                ∇², VJP_λ_∂∇²a_∂a, distance)
         else
             twrow("Operator named $(operator) not implemented inside Tikhonov regularization")
         end
@@ -194,7 +195,7 @@ function loss(
         regH = loss(lossType.reg, H₀, Δx, Δy, mask, normalization)
         return regH
     else
-        return 0.0
+        return zero(F)
     end
 end
 function backward_loss(
@@ -325,12 +326,13 @@ function loss(
         θ_p, lo, hi = gridded_parameter(regType, θ, simulation.parameters.physical)
 
         key = Symbol("$(glacier_idx)")
-        field = @. lo+(hi-lo)*(tanh.(θ_p[key])+1)/2
+        θ_field = θ_p[key]::AbstractMatrix{eltype(θ)}
+        field = @. lo + (hi - lo) * (tanh(θ_field) + 1) / 2
         mask = trues(size(H) .- 1)
 
         return loss(regType.reg, field, Δx, Δy, mask, normalization)
     else
-        return 0.0
+        return zero(F)
     end
 end
 function backward_loss(
@@ -435,26 +437,6 @@ function VJP_λ_∂∇²a_∂a(
     ∂a[:, 2:end] .+= λ_in[:, 1:(end - 1)] ./ Δy^2
     ∂a[:, 1:(end - 1)] .+= λ_in[:, 2:end] ./ Δy^2
     return ∂a
-end
-
-# `∇²` writes into the interior of a zero matrix, so Zygote refuses it and every Tikhonov
-# based regularization fails under SciMLSensitivityAdjoint. The analytical reverse already
-# exists and is the one `TikhonovRegularization` pairs with `∇²`, so we hand it to
-# ChainRules rather than rewriting the forward.
-function ChainRules.rrule(
-        ::typeof(∇²),
-        a::Matrix{F},
-        Δx::F,
-        Δy::F
-) where {F <: AbstractFloat}
-    ∇²a = ∇²(a, Δx, Δy)
-    function ∇²_pullback(Δ)
-        Δ isa ChainRules.AbstractZero && return (ChainRules.NoTangent(),
-            ChainRules.ZeroTangent(), ChainRules.NoTangent(), ChainRules.NoTangent())
-        ∂a = VJP_λ_∂∇²a_∂a(ChainRules.unthunk(Δ), a, Δx, Δy)
-        return (ChainRules.NoTangent(), ∂a, ChainRules.NoTangent(), ChainRules.NoTangent())
-    end
-    return ∇²a, ∇²_pullback
 end
 
 loss_uses_velocity(lossType::VelocityRegularization) = true

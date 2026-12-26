@@ -35,7 +35,7 @@ params = Parameters(
     UDE = UDEparameters(
         grad = SciMLSensitivityAdjoint(),
         sensealg = InterpolatingAdjoint(autojacvec = SciMLSensitivity.EnzymeVJP()),
-        optim_autoAD = Optimization.AutoZygote(),
+        optim_autoAD = Optimization.AutoEnzyme(),
         empirical_loss_function = LossH(),
         target = :A
     ),

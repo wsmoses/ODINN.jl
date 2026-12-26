@@ -132,9 +132,7 @@ function test_grad_finite_diff(
         # Return the built `(simulation, θ)` without running the gradient, to test one part of
         # the adjoint on the same setup.
         return_setup = false,
-        # Override the sensealg of the automatic adjoint, to compare VJP backends. Velocity
-        # losses were 14.8x wrong through the automatic path (thickness losses were exact),
-        # because their seeds come from an rrule that runs Enzyme inside the Zygote pullback.
+        # Override the sensealg of the automatic adjoint, to compare VJP backends.
         sensealg = nothing,
         functional_inv = true,
         scalar = true,
@@ -188,7 +186,8 @@ function test_grad_finite_diff(
                    sensealg_override
     else
         optim_autoAD = ODINN.NoAD()
-        sensealg = isnothing(sensealg_override) ? SciMLSensitivity.ZygoteAdjoint() :
+        sensealg = isnothing(sensealg_override) ?
+                   InterpolatingAdjoint(autojacvec = SciMLSensitivity.EnzymeVJP()) :
                    sensealg_override
     end
 
@@ -493,20 +492,13 @@ end
 """
     test_initial_condition_filter_type_stability()
 
-Solver-free guard: every `initial_condition_filter` must return a concrete float array,
-including under Zygote.
+Solver-free guard: every `initial_condition_filter` must return a concrete float array
+and produce a finite gradient under Enzyme.
 
-`σ_zang` returned the literal `0.0` below its threshold and `x` unchanged above it. Those
-agree for a plain `Float64` input, so a direct broadcast looks fine, but inside Zygote the
-elements are `ForwardDiff.Dual` and the two branches disagree: `promote_typejoin` widens the
-result to `Matrix{Real}`. It only triggers when values sit on *both* sides of the threshold
-at once, so it stayed hidden until an optimizer moved some θ.IC across `-β/2` mid-training.
-
-The abstract array then reaches the solver as `u0` via `evaluate_H₀`/`define_iceflow_prob`
-and breaks in two unrelated ways: with a stabilized solver OrdinaryDiffEq takes its cache
-types from the state's bottom eltype, `one(Real)` is `1::Int64`, and ROCK2 builds a float
-tableau as `Int64[...]` (`InexactError`, hundreds of frames away); without one, Zygote
-returns no θ.IC gradient at all and the initial condition silently stops training.
+`σ_zang` previously returned the literal `0.0` below its threshold and `x` unchanged above
+it. When values sit on *both* sides of the threshold at once under AD or dual numbers,
+mismatched branch return types widen the result to `Matrix{Real}`, breaking downstream
+solvers and gradients.
 
 No test covered `:Zang1980` on a gradient path -- every gradient test uses `:softplus` -- so
 this is checked here directly, with no solver involved.
@@ -516,19 +508,18 @@ function test_initial_condition_filter_type_stability()
     x = [-5.0 0.0; 3.0 -2.0]
 
     for f in (ODINN.σ_zang, v -> log(1 + exp(v)))
-        @test typeof(f.(x)) == Matrix{Float64}
+        y = f.(x)
+        @test typeof(y) == Matrix{Float64}
+        @test typeof(f.(Float32.(x))) == Matrix{Float32}
+        @test isconcretetype(eltype(y))
+        @test eltype(y) <: AbstractFloat
 
-        seen = Ref{Any}(nothing)
-        g, = ODINN.Zygote.gradient(x) do t
-            y = f.(t)
-            ODINN.Zygote.ignore() do
-                seen[] = typeof(y)
-            end
-            sum(y)
-        end
-        @test isconcretetype(eltype(seen[]))
-        @test eltype(seen[]) <: AbstractFloat
-        # A widened eltype also costs the gradient outright, so assert it survives.
+        g = Enzyme.make_zero(x)
+        Enzyme.autodiff(
+            EnzymeCore.Reverse,
+            Const(t -> sum(f.(t))), Active,
+            Duplicated(x, g)
+        )
         @test g isa AbstractMatrix
         @test all(isfinite, g)
     end
@@ -673,7 +664,7 @@ end
 
 With `normalize = :observations` the simple losses are divided by the number of pixels in the
 mask, not by `normalization`: the value is a mean over the observations. The manual backward is
-checked against Zygote, which is what the automatic adjoint differentiates.
+checked against Enzyme, which is what the automatic adjoint differentiates.
 """
 function test_loss_normalize()
     nx, ny = 8, 7
@@ -688,8 +679,13 @@ function test_loss_normalize()
               loss(cells, a, b, mask, normalization) * normalization / count(mask)
         # The value does not depend on `normalization`
         @test loss(obs_norm, a, b, mask, 1.0) == loss(obs_norm, a, b, mask, 1e6)
-        ∂a_zygote, = Zygote.gradient(x -> loss(obs_norm, x, b, mask, normalization), a)
-        @test backward_loss(obs_norm, a, b, mask, normalization) ≈ ∂a_zygote
+        ∂a_enzyme = Enzyme.make_zero(a)
+        Enzyme.autodiff(
+            EnzymeCore.Reverse,
+            Const(loss), Active,
+            Const(obs_norm), Duplicated(a, ∂a_enzyme), Const(b), Const(mask), Const(normalization)
+        )
+        @test backward_loss(obs_norm, a, b, mask, normalization) ≈ ∂a_enzyme
     end
     @test_throws ArgumentError loss(L2Sum(normalize = :other), a, b, mask, normalization)
 end
@@ -749,7 +745,7 @@ end
 """
     test_initial_thickness_regularization_backward()
 
-Check the manual `backward_loss` of `InitialThicknessRegularization` against Zygote and a
+Check the manual `backward_loss` of `InitialThicknessRegularization` against Enzyme and a
 central finite difference of its own forward `loss`, with no solver in the comparison.
 
 `θ.IC` is stored scaled by `H₀_scale`, so `∂L/∂θ.IC = ∂L/∂H₀ ⋅ ∂H₀/∂θ.IC`. The manual
@@ -773,24 +769,36 @@ function test_initial_thickness_regularization_backward()
     reg = InitialThicknessRegularization(2010.0)
     nrm = Sleipnir.Float(prod(size(glacier.H₀)))
     Δtj = (; H = 0.0, V = 0.0)
-    fwd(p) = ODINN.loss(reg, glacier.H₀, nothing, nothing, nothing, nothing,
-        2010.0, 1, p, simulation, nrm, Δtj)
+    fwd(p,
+        sim,
+        r,
+        H₀,
+        n,
+        dt) = ODINN.loss(r, H₀, nothing, nothing, nothing, nothing,
+        2010.0, 1, p, sim, n, dt)
     manual = ODINN.backward_loss(reg, glacier.H₀, nothing, nothing, nothing, nothing,
         2010.0, 1, θ, simulation, nrm, Δtj)[2]
-    zygote, = ODINN.Zygote.gradient(fwd, θ)
+    enzyme_grad = Enzyme.make_zero(θ)
+    Enzyme.autodiff(
+        EnzymeCore.set_runtime_activity(EnzymeCore.Reverse),
+        Const(fwd), Active,
+        Duplicated(θ, enzyme_grad), Const(simulation), Const(reg),
+        Const(glacier.H₀), Const(nrm), Const(Δtj)
+    )
 
     # getproperty returns a view, θ.IC[sym] would return a copy
     icview(p) = vec(getproperty(p.IC, Symbol("1")))
-    m, z = icview(manual), icview(zygote)
-    @test norm(m .- z) / norm(z) < 1e-10
+    m, e = icview(manual), icview(enzyme_grad)
+    @test norm(m .- e) / norm(e) < 1e-10
 
-    for k in sortperm(abs.(z); rev = true)[1:5]
+    for k in sortperm(abs.(e); rev = true)[1:5]
         h = 1e-6 * max(abs(icview(θ)[k]), 1.0)
         pp = copy(θ)
         icview(pp)[k] += h
         pm = copy(θ)
         icview(pm)[k] -= h
-        fd = (fwd(pp) - fwd(pm)) / (2h)
+        fd = (fwd(pp, simulation, reg, glacier.H₀, nrm, Δtj) -
+              fwd(pm, simulation, reg, glacier.H₀, nrm, Δtj)) / (2h)
         @test abs(m[k] - fd) / abs(fd) < 1e-6
     end
 end
@@ -799,7 +807,7 @@ end
     test_sliding_regularization_backward()
 
 Check the manual `backward_loss` of `SlidingRegularization` (through the tanh map of `LawC`)
-against Zygote and a central finite difference of its own forward `loss`, with no solver.
+against Enzyme and a central finite difference of its own forward `loss`, with no solver.
 """
 function test_sliding_regularization_backward()
     simulation,
@@ -816,21 +824,29 @@ function test_sliding_regularization_backward()
     t₀ = simulation.parameters.simulation.tspan[1]
     nrm = Sleipnir.Float(prod(size(glacier.H₀)))
     Δtj = (; H = 0.0, V = 0.0)
-    fwd(p) = ODINN.loss(reg, glacier.H₀, nothing, nothing, nothing, nothing,
-        t₀, 1, p, simulation, nrm, Δtj)
+    fwd(p, sim, r, H₀, t, n,
+        dt) = ODINN.loss(r, H₀, nothing, nothing, nothing, nothing,
+        t, 1, p, sim, n, dt)
     manual = ODINN.backward_loss(reg, glacier.H₀, nothing, nothing, nothing, nothing,
         t₀, 1, θ, simulation, nrm, Δtj)[2]
-    zygote, = ODINN.Zygote.gradient(fwd, θ)
-    m, z = Cview(manual), Cview(zygote)
-    @test norm(m .- z) / norm(z) < 1e-10
+    enzyme_grad = Enzyme.make_zero(θ)
+    Enzyme.autodiff(
+        EnzymeCore.set_runtime_activity(EnzymeCore.Reverse),
+        Const(fwd), Active,
+        Duplicated(θ, enzyme_grad), Const(simulation), Const(reg),
+        Const(glacier.H₀), Const(t₀), Const(nrm), Const(Δtj)
+    )
+    m, e = Cview(manual), Cview(enzyme_grad)
+    @test norm(m .- e) / norm(e) < 1e-10
 
-    for k in sortperm(abs.(z); rev = true)[1:5]
+    for k in sortperm(abs.(e); rev = true)[1:5]
         h = 1e-6 * max(abs(Cview(θ)[k]), 1.0)
         pp = copy(θ)
         Cview(pp)[k] += h
         pm = copy(θ)
         Cview(pm)[k] -= h
-        fd = (fwd(pp) - fwd(pm)) / (2h)
+        fd = (fwd(pp, simulation, reg, glacier.H₀, t₀, nrm, Δtj) -
+              fwd(pm, simulation, reg, glacier.H₀, t₀, nrm, Δtj)) / (2h)
         @test abs(m[k] - fd) / abs(fd) < 1e-6
     end
 end
@@ -1119,13 +1135,20 @@ function test_grad_Halfar(
 
     # Retrieve apply parametrization from inversion
     # TODO: replace function below
-    ∇θ, = Zygote.gradient(
-        _θ -> apply_parametrization(
-            model.trainable_components.target;
+    ∇θ = Enzyme.make_zero(θ)
+    Enzyme.autodiff(
+        EnzymeCore.set_runtime_activity(EnzymeCore.Reverse),
+        Const((_θ,
+            m,
+            g,
+            p) -> apply_parametrization(
+            m.trainable_components.target;
             H = nothing, ∇S = nothing, θ = _θ,
-            iceflow_model = only(model.iceflow), trainable_components = model.trainable_components,
-            glacier = only(glaciers), params = parameters),
-        θ)
+            iceflow_model = only(m.iceflow), trainable_components = m.trainable_components,
+            glacier = only(g), params = p)),
+        Active,
+        Duplicated(θ, ∇θ), Const(model), Const(glaciers), Const(parameters)
+    )
     dθ_halfar = ∂A_enzyme[1] * ∇θ
 
     # Compute gradient with manual implementation of the backward + discrete adjoint of SIA2D
@@ -1184,7 +1207,7 @@ function test_grad_sciml_vs_manual(; thres = [1e-3, 1e-13, 1e-3])
         UDE = UDEparameters(
             grad = ODINN.SciMLSensitivityAdjoint(),
             sensealg = InterpolatingAdjoint(autojacvec = SciMLSensitivity.EnzymeVJP()),
-            optim_autoAD = Optimization.AutoZygote(),
+            optim_autoAD = Optimization.AutoEnzyme(),
             empirical_loss_function = LossH(),
             target = :A
         ),

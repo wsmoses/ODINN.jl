@@ -43,7 +43,6 @@ function test_adjoint_SIA2D(
             minA = 8e-21,
             maxA = 8e-17),
         UDE = UDEparameters(
-            sensealg = SciMLSensitivity.ZygoteAdjoint(),
             optim_autoAD = ODINN.NoAD(),
             grad = adjointFlavor,
             optimization_method = "AD+AD",
@@ -251,7 +250,6 @@ function test_adjoint_surface_V(
             minA = 8e-21,
             maxA = 8e-18),
         UDE = UDEparameters(
-            sensealg = SciMLSensitivity.ZygoteAdjoint(),
             optim_autoAD = ODINN.NoAD(),
             grad = adjointFlavor,
             optimization_method = "AD+AD",

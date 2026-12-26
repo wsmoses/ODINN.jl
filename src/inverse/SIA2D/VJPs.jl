@@ -204,9 +204,11 @@ function VJP_λ_∂MB∂H(VJPMode::NoVJP, λ, H, simulation::Simulation, glacier
     return zero(λ)
 end
 
-# Automatic (SciMLSensitivityAdjoint) differentiation of H → V. `V_from_H` mutates the law
-# cache, so Zygote cannot differentiate it: its rrule computes the VJP with Enzyme, as
-# `VJP_λ_∂SIA∂H(::EnzymeVJP, …)` does. This is used by all the velocity losses.
+# Automatic (SciMLSensitivityAdjoint) differentiation of H → V. `V_from_H` calls
+# `surface_V` / `surface_V_diffusivity!`, which hits an Enzyme LLVM verification issue
+# (ODINN-SciML/Huginn.jl#190), and `V = ‖(Vx, Vy)‖` needs an analytical 0/0 guard at
+# ice-free cells where Vx = Vy = V = 0. This custom Enzyme rule delegates to
+# `Huginn.surface_V_inplace!` via `∂V_from_H_vjp!`, as `VJP_λ_∂SIA∂H(::EnzymeVJP, …)` does.
 
 # Enzyme VJP of H → (Vx, Vy) through `Huginn.surface_V_inplace!`: returns (∂H, ∂θ) for the
 # seeds (dVx, dVy), which already include the part of V = ‖(Vx, Vy)‖.
@@ -229,35 +231,113 @@ function ∂V_from_H_vjp!(dVx, dVy, H, θ, simulation, t)
     return dH, dθ
 end
 
-# Lets Zygote (SciMLSensitivityAdjoint path) differentiate velocity-based losses.
+function EnzymeCore.EnzymeRules.inactive_kwarg(
+        ::typeof(Huginn.V_from_H), simulation::Inversion, H, t, θ; kwargs...)
+    nothing
+end
+
+# Lets Enzyme (SciMLSensitivityAdjoint path) differentiate velocity-based losses.
 # Only the `:centered` placement is supported: the Enzyme VJP differentiates
 # `Huginn.surface_V_inplace!`, which has the `:centered` placement built in.
-function ChainRules.rrule(
-        ::typeof(Huginn.V_from_H), simulation::Inversion, H, t, θ;
+function EnzymeCore.EnzymeRules.augmented_primal(
+        config::EnzymeCore.EnzymeRules.RevConfigWidth{1},
+        func::Const{typeof(Huginn.V_from_H)},
+        ::Type{RTA},
+        simulation::EnzymeCore.Annotation{<:Inversion},
+        H::EnzymeCore.Annotation{<:Matrix{<:AbstractFloat}},
+        t::EnzymeCore.Annotation{<:Real},
+        θ::EnzymeCore.Annotation;
         padding_method = :centered
-)
+) where {RTA <: EnzymeCore.Annotation}
     padding_method == :centered ||
         throw(ArgumentError("Only the :centered padding_method is supported by the automatic adjoint, got $(padding_method)."))
-    Vx, Vy, V = Huginn.V_from_H(simulation, H, t, θ; padding_method = padding_method)
-    function V_from_H_pullback(Δ)
-        if Δ isa ChainRules.AbstractZero
-            return (ChainRules.NoTangent(), ChainRules.NoTangent(),
-                ChainRules.ZeroTangent(), ChainRules.NoTangent(), ChainRules.ZeroTangent())
-        end
-        # Fold all three output cotangents into (dVx, dVy) seeds for Enzyme.
-        # ΔV through V=‖(Vx,Vy)‖ is handled analytically here to avoid 0/0 NaN
-        # at ice-free cells where Vx=Vy=V=0.
-        dVx = Δ[1] isa ChainRules.AbstractZero ? zero(Vx) : Array(ChainRules.unthunk(Δ[1]))
-        dVy = Δ[2] isa ChainRules.AbstractZero ? zero(Vy) : Array(ChainRules.unthunk(Δ[2]))
-        if !(Δ[3] isa ChainRules.AbstractZero)
-            dV = ChainRules.unthunk(Δ[3])
-            # ∂V/∂Vx = Vx/V; zero where V=0 (Vx=0 there, so cotangent is 0)
-            @. dVx += ifelse(V > 0, dV * Vx / V, zero(eltype(Vx)))
-            @. dVy += ifelse(V > 0, dV * Vy / V, zero(eltype(Vy)))
-        end
-        ∂H, ∂θ = ∂V_from_H_vjp!(dVx, dVy, H, θ, simulation, t)
-        return (ChainRules.NoTangent(), ChainRules.NoTangent(), ∂H,
-            ChainRules.NoTangent(), ∂θ)
+    Vx, Vy,
+    V = Huginn.V_from_H(
+        simulation.val, H.val, t.val, θ.val; padding_method = padding_method)
+    primal = EnzymeCore.EnzymeRules.needs_primal(config) ? (Vx, Vy, V) : nothing
+    shadow = if EnzymeCore.EnzymeRules.needs_shadow(config)
+        (Enzyme.make_zero(Vx), Enzyme.make_zero(Vy), Enzyme.make_zero(V))
+    else
+        nothing
     end
-    return (Vx, Vy, V), V_from_H_pullback
+    tape = EnzymeCore.EnzymeRules.needs_shadow(config) ?
+           (shadow, Vx, Vy, V, copy(H.val)) : nothing
+    return EnzymeCore.EnzymeRules.AugmentedReturn(primal, shadow, tape)
+end
+
+const _DEFERRED_V_VJP_KEY = :_ODINN_DEFERRED_V_VJPS
+
+function _apply_or_defer_V_from_H_vjp!(
+        dVx, dVy, H_saved, θ_val, sim_val, t_val, H_dval, θ_dval)
+    queue = get(task_local_storage(), _DEFERRED_V_VJP_KEY, nothing)
+    if !isnothing(queue)
+        push!(queue, (dVx, dVy, H_saved, θ_val, sim_val, t_val, H_dval, θ_dval))
+        return nothing
+    end
+    # Standalone Enzyme call outside `grad_parallel_loss_iceflow!`: use `Base.invokelatest`
+    # so the nested `Enzyme.autodiff` compiles in its own LLVM module.
+    ∂H, ∂θ = Base.invokelatest(∂V_from_H_vjp!, dVx, dVy, H_saved, θ_val, sim_val, t_val)
+    !isnothing(H_dval) && (H_dval .+= ∂H)
+    !isnothing(θ_dval) && (θ_dval .+= ∂θ)
+    return nothing
+end
+
+function _flush_deferred_V_from_H_vjps!(queue)
+    for (dVx, dVy, H_saved, θ_val, sim_val, t_val, H_dval, θ_dval) in queue
+        ∂H, ∂θ = ∂V_from_H_vjp!(dVx, dVy, H_saved, θ_val, sim_val, t_val)
+        !isnothing(H_dval) && (H_dval .+= ∂H)
+        !isnothing(θ_dval) && (θ_dval .+= ∂θ)
+    end
+    empty!(queue)
+    return nothing
+end
+
+function _extract_shadow(arg, rta::Bool)
+    if arg isa Duplicated || arg isa DuplicatedNoNeed
+        return (rta && arg.dval === arg.val) ? nothing : arg.dval
+    elseif arg isa MixedDuplicated
+        return (rta && arg.dval[] === arg.val) ? nothing : arg.dval[]
+    end
+    return nothing
+end
+
+function EnzymeCore.EnzymeRules.reverse(
+        config::EnzymeCore.EnzymeRules.RevConfigWidth{1},
+        func::Const{typeof(Huginn.V_from_H)},
+        ::Type{RTA},
+        tape,
+        simulation::EnzymeCore.Annotation{<:Inversion},
+        H::EnzymeCore.Annotation{<:Matrix{<:AbstractFloat}},
+        t::EnzymeCore.Annotation{<:Real},
+        θ::EnzymeCore.Annotation;
+        padding_method = :centered
+) where {RTA <: EnzymeCore.Annotation}
+    if EnzymeCore.EnzymeRules.needs_shadow(config)
+        (dVx_out, dVy_out, dV_out), Vx, Vy, V, H_saved = tape
+        # Fold all three output cotangents into (dVx, dVy) seeds for Enzyme.
+        # ΔV through V = ‖(Vx, Vy)‖ is handled analytically here to avoid 0/0 NaN
+        # at ice-free cells where Vx = Vy = V = 0.
+        dVx = copy(dVx_out)
+        dVy = copy(dVy_out)
+        @. dVx += ifelse(V > 0, dV_out * Vx / V, zero(eltype(Vx)))
+        @. dVy += ifelse(V > 0, dV_out * Vy / V, zero(eltype(Vy)))
+        Enzyme.make_zero!(dVx_out)
+        Enzyme.make_zero!(dVy_out)
+        Enzyme.make_zero!(dV_out)
+
+        rta = EnzymeCore.EnzymeRules.runtime_activity(config)
+        H_dval = _extract_shadow(H, rta)
+        θ_dval = _extract_shadow(θ, rta)
+        if (!isnothing(H_dval) || !isnothing(θ_dval)) &&
+           (any(!iszero, dVx) || any(!iszero, dVy))
+            _apply_or_defer_V_from_H_vjp!(
+                dVx, dVy, H_saved, θ.val, simulation.val, t.val, H_dval, θ_dval)
+        end
+    end
+    return (
+        simulation isa Active ? zero(simulation.val) : nothing,
+        H isa Active ? zero(H.val) : nothing,
+        t isa Active ? zero(t.val) : nothing,
+        θ isa Active ? zero(θ.val) : nothing
+    )
 end

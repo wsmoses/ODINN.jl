@@ -296,7 +296,7 @@ params = Parameters(
 
 **Do you also need `backward_loss`?**
 
-`backward_loss` returns `∂L/∂a` (same shape as `a`), zero outside the mask. It is only called by ODINN's manual adjoint methods (`DiscreteAdjoint` and `ContinuousAdjoint`). With `SciMLSensitivityAdjoint` (configured via `UDEparameters(grad = SciMLSensitivityAdjoint(), optim_autoAD = Optimization.AutoZygote())`), Zygote differentiates through the loss automatically and `backward_loss` is never called. You only need it for the manual adjoints:
+`backward_loss` returns `∂L/∂a` (same shape as `a`), zero outside the mask. It is only called by ODINN's manual adjoint methods (`DiscreteAdjoint` and `ContinuousAdjoint`). With `SciMLSensitivityAdjoint` (configured via `UDEparameters(grad = SciMLSensitivityAdjoint(), optim_autoAD = Optimization.AutoEnzyme())`), Enzyme differentiates through the loss automatically and `backward_loss` is never called. You only need it for the manual adjoints:
 
 ```julia
 function ODINN.backward_loss(::MyLoss, a::Matrix, b::Matrix, mask::BitMatrix, normalization)
@@ -317,7 +317,7 @@ See [Sensitivity analysis](sensitivity.md) for a guide to choosing between adjoi
 
 **When do you need a custom target?** Only if you use ODINN's manual adjoint methods (`ContinuousAdjoint` or `DiscreteAdjoint`). Those methods require an explicit `AbstractSIA2DTarget` that hand-codes how your quantity enters the SIA2D diffusivity Jacobians. Currently implemented targets cover `A` (Glen flow rate factor) and `D` (diffusivity): `SIA2D_A_target`, `SIA2D_D_target`, `SIA2D_D_hybrid_target`.
 
-If you use `SciMLSensitivityAdjoint` instead, no custom target is needed — Zygote + SciMLSensitivity differentiate through the full ODE automatically. This means parameters like the basal sliding coefficient `C` can already be inverted today via `SciMLSensitivityAdjoint`, simply by adding a `C` law to `SIA2Dmodel` and registering it in `TrainableComponents` — no new target code required.
+If you use `SciMLSensitivityAdjoint` instead, no custom target is needed — Enzyme + SciMLSensitivity differentiate through the full ODE automatically. This means parameters like the basal sliding coefficient `C` can already be inverted today via `SciMLSensitivityAdjoint`, simply by adding a `C` law to `SIA2Dmodel` and registering it in `TrainableComponents` — no new target code required.
 
 **To add a manual adjoint target for a new quantity**, subtype `AbstractSIA2DTarget` and implement:
 

@@ -35,6 +35,14 @@ function _pred_NN(inp::Vector{F}, smodel, θ, prescale, postscale) where {F <: A
     return only(postscale(smodel(prescale(inp), θ)))
 end
 
+function _pred_NN_U(θ, h, ∇s, smodel, prescale, postscale)
+    return _pred_NN([h, ∇s], smodel, θ.U, prescale, postscale)
+end
+
+function _sum_law(f!, cache, inputs, θ)
+    return sum(f!(cache, inputs, θ))
+end
+
 """
     LawU(
         nn_model::NeuralNetwork,
@@ -74,15 +82,13 @@ See also `SIA2D_D_target`.
 
 # Notes
 
-  - The computation is compatible with Zygote for automatic differentiation.
+  - The computation is compatible with Enzyme for automatic differentiation.
 
 # Details
 
-  - The function wraps the architecture and state of the neural network in a`StatefulLuxLayer`.
+  - The function wraps the architecture and state of the neural network in a `StatefulLuxLayer`.
   - The resulting law takes input variables, applies the neural network, and scales its output
     to match `max_NN`.
-  - The in-place assignment to `cache` is ignored in differentiation to allow gradient
-    computation with Zygote.
   - The `init_cache` function initializes the cache with a zero matrix.
 
 # Example
@@ -114,10 +120,7 @@ function LawU(
     f! = let smodel = smodel, prescale = prescale, postscale = postscale
         function (cache, inp, θ)
             U = ((h, ∇s) -> _pred_NN([h, ∇s], smodel, θ.U, prescale, postscale)).(inp.H̄, inp.∇S)
-            # Flag the in-place assignment as non differentiated and return D instead in
-            # order to be able to compute ∂D∂θ with Zygote
-            # We introduce the extra dependency w.r.t H
-            Zygote.@ignore_derivatives cache.value .= U
+            cache.value .= U
             return U
         end
     end
@@ -157,11 +160,16 @@ function LawU(
             grads = [zeros(only(size(θ)))
                      for i in 1:length(nodes_H), j in 1:length(nodes_∇S)]
             # Evaluate gradients in nodes
+            grad = Enzyme.make_zero(θ)
             for (i, h) in enumerate(nodes_H), (j, ∇s) in enumerate(nodes_∇S)
                 # We don't do this evaluation with f! since this evaluates a matrix
-                grad, = Zygote.gradient(
-                    _θ -> _pred_NN(
-                        [h, ∇s], smodel, _θ.U, prescale, postscale), θ)
+                Enzyme.make_zero!(grad)
+                Enzyme.autodiff(
+                    EnzymeCore.set_runtime_activity(EnzymeCore.Reverse),
+                    Const(_pred_NN_U), Active,
+                    Duplicated(θ, grad), Const(h), Const(∇s),
+                    Const(smodel), Const(prescale), Const(postscale)
+                )
                 grads[i, j] .= ODINN.ComponentVector2Vector(grad.U)
             end
             cache.interp_θ = interpolate((nodes_H, nodes_∇S), grads, Gridded(Linear()))
@@ -217,15 +225,13 @@ Please refer to `SIA2D_D_hybrid_target` for a mathematical definition.
 
 # Notes
 
-  - The computation is compatible with Zygote for automatic differentiation.
+  - The computation is compatible with Enzyme for automatic differentiation.
 
 # Details
 
-  - The function wraps the architecture and state of the neural network in a`StatefulLuxLayer`.
+  - The function wraps the architecture and state of the neural network in a `StatefulLuxLayer`.
   - The resulting law takes input variables, applies the neural network, and scales its output
     to match the maximum value which is either `max_NN` or `params.physical.maxA`.
-  - The in-place assignment to `cache` is ignored in differentiation to allow gradient
-    computation with Zygote.
   - The `init_cache` function initializes the cache with a zero matrix.
 
 # Example
@@ -257,10 +263,7 @@ function LawY(
             inputs = (; T = iAvgScalarTemp(), H̄ = iH̄()),
             f! = function (cache, inp, θ)
                 Y = map(h -> _pred_NN([inp.T, h], smodel, θ.Y, prescale, postscale), inp.H̄)
-
-                # Flag the in-place assignment as non differentiated and return Y instead in
-                # order to be able to compute ∂Y∂θ with Zygote
-                Zygote.@ignore_derivatives cache.value .= Y
+                cache.value .= Y
                 return Y
             end,
             init_cache = function (simulation, glacier_idx, θ; scalar::Bool = true)
@@ -305,11 +308,9 @@ See also `SIA2D_A_target`.
 
 # Details
 
-  - The function wraps the architecture and state of the neural network in a`StatefulLuxLayer`.
+  - The function wraps the architecture and state of the neural network in a `StatefulLuxLayer`.
   - The resulting law takes input variables, applies the neural network, and scales its output
     to be between `params.physical.minA` and `params.physical.maxA`.
-  - The in-place assignment to `cache` is ignored in differentiation to allow gradient
-    computation with Zygote when using DifferentiationInterface.
   - The `init_cache` function initializes the cache with a scalar zero for the forward
     placeholder, and with a vector of zeros for the VJP placeholder.
 
@@ -354,15 +355,18 @@ function LawA(
         function (cache, inp, θ)
             inp = collect(values(inp))
             A = only(scale(smodel(inp, θ.A), (min_NN, max_NN)))
-
-            # Flag the in-place assignment as non differentiated and return A instead in
-            # order to be able to compute ∂A∂θ with Zygote
-            Zygote.@ignore_derivatives cache.value .= A
+            cache.value .= A
             return A
         end
     end
     p_VJP! = function (cache, vjpsPrepLaw, inputs, θ)
-        ret, = Zygote.gradient(_θ -> f!(cache, inputs, _θ), θ)
+        ret = Enzyme.make_zero(θ)
+        dcache = Enzyme.make_zero(cache)
+        Enzyme.autodiff(
+            EnzymeCore.set_runtime_activity(EnzymeCore.Reverse),
+            Const(f!), Active,
+            Duplicated(cache, dcache), Const(inputs), Duplicated(θ, ret)
+        )
         cache.vjp_θ .= ret.A
     end
     A_law = if scalar
@@ -423,7 +427,7 @@ function LawA(params::Sleipnir.Parameters; scalar::Bool = true)
                 val = @. min_A +
                          (max_A - min_A) * (tanh.(θ.A[Symbol("$(cache.glacier_id)")]) + 1) /
                          2
-                Zygote.@ignore_derivatives cache.value .= val
+                cache.value .= val
                 return val
             end
         end
@@ -432,7 +436,13 @@ function LawA(params::Sleipnir.Parameters; scalar::Bool = true)
         end
 
         p_VJP! = function (cache, vjpsPrepLaw, inputs, θ)
-            ret, = Zygote.gradient(_θ -> f!(cache, inputs, _θ), θ)
+            ret = Enzyme.make_zero(θ)
+            dcache = Enzyme.make_zero(cache)
+            Enzyme.autodiff(
+                EnzymeCore.set_runtime_activity(EnzymeCore.Reverse),
+                Const(_sum_law), Active,
+                Const(f!), Duplicated(cache, dcache), Const(inputs), Duplicated(θ, ret)
+            )
             cache.vjp_θ[1] = only(ret.A[Symbol("$(cache.glacier_id)")])
         end
 
@@ -449,7 +459,7 @@ function LawA(params::Sleipnir.Parameters; scalar::Bool = true)
                 val = @. min_A +
                          (max_A - min_A) * (tanh.(θ.A[Symbol("$(cache.glacier_id)")]) + 1) /
                          2
-                Zygote.@ignore_derivatives cache.value .= val
+                cache.value .= val
                 return val
             end
         end
@@ -463,7 +473,13 @@ function LawA(params::Sleipnir.Parameters; scalar::Bool = true)
         p_VJP! = function (cache, vjpsPrepLaw, inputs, θ)
             # In this function we compute the diagonal of the Jacobian since `f!` applies element-wise
             # We do so by using the `sum` trick below
-            ret, = Zygote.gradient(_θ -> sum(f!(cache, inputs, _θ)), θ)
+            ret = Enzyme.make_zero(θ)
+            dcache = Enzyme.make_zero(cache)
+            Enzyme.autodiff(
+                EnzymeCore.set_runtime_activity(EnzymeCore.Reverse),
+                Const(_sum_law), Active,
+                Const(f!), Duplicated(cache, dcache), Const(inputs), Duplicated(θ, ret)
+            )
             cache.vjp_θ .= vec(ret.A[Symbol("$(cache.glacier_id)")])
         end
 
@@ -513,7 +529,7 @@ function LawC(params::Sleipnir.Parameters; scalar::Bool = true)
     f! = let max_C = max_C
         function (cache, inp, θ)
             val = @. max_C * (tanh.(θ.C[Symbol("$(cache.glacier_id)")]) + 1) / 2
-            Zygote.@ignore_derivatives cache.value .= val
+            cache.value .= val
             return val
         end
     end

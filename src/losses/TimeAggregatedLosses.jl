@@ -306,6 +306,30 @@ function backward_time_aggregated_loss(
     (FillArrays.Fill(FillArrays.Zeros(size(H_pred[1])...), length(H_pred)), zero(θ))
 end
 
+@inline function _sum_multiloss_time_aggregated(
+        ::Tuple{}, ::Tuple{},
+        H_pred::Vector{Matrix{F}}, H_ref, V_ref, Vx_ref, Vy_ref,
+        t::Vector{F}, glacier_idx::Integer, θ, simulation,
+        normalization::F, Δt
+) where {F <: AbstractFloat}
+    return zero(F)
+end
+@inline function _sum_multiloss_time_aggregated(
+        losses::Tuple, λs::Tuple,
+        H_pred::Vector{Matrix{F}}, H_ref, V_ref, Vx_ref, Vy_ref,
+        t::Vector{F}, glacier_idx::Integer, θ, simulation,
+        normalization::F, Δt
+) where {F <: AbstractFloat}
+    return first(λs) * time_aggregated_loss(
+        first(losses), H_pred, H_ref, V_ref, Vx_ref, Vy_ref,
+        t, glacier_idx, θ, simulation, normalization, Δt
+    ) + _sum_multiloss_time_aggregated(
+        Base.tail(losses), Base.tail(λs),
+        H_pred, H_ref, V_ref, Vx_ref, Vy_ref,
+        t, glacier_idx, θ, simulation, normalization, Δt
+    )
+end
+
 function time_aggregated_loss(
         lossType::MultiLoss,
         H_pred::Vector{Matrix{F}},
@@ -318,23 +342,11 @@ function time_aggregated_loss(
         normalization::F,
         Δt
 ) where {F <: AbstractFloat}
-    λs = @ignore_derivatives(SVector(lossType.λs...))
-    return sum(ntuple(
-        i -> ( # Map doesn't work with Zygote, this is why we use this ntuple
-            λs[i] * time_aggregated_loss( # Combine contribution of each loss
-            lossType.losses[i],
-            H_pred,
-            H_ref,
-            V_ref, Vx_ref, Vy_ref,
-            t,
-            glacier_idx,
-            θ,
-            simulation,
-            normalization,
-            Δt
-        )
-        ),
-        length(lossType.losses)))
+    return _sum_multiloss_time_aggregated(
+        lossType.losses, lossType.λs,
+        H_pred, H_ref, V_ref, Vx_ref, Vy_ref,
+        t, glacier_idx, θ, simulation, normalization, Δt
+    )
 end
 function backward_time_aggregated_loss(
         lossType::MultiLoss,

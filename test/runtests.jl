@@ -42,7 +42,6 @@ using LinearAlgebra
 using Optim, Optimisers, OptimizationOptimisers, OptimizationOptimJL
 using SciMLSensitivity
 using Statistics
-using Zygote
 using ProgressMeter
 using Printf
 using Lux
@@ -156,10 +155,10 @@ ENV["GKSwstype"] = "nul"
             mb_fd = (adaptive = false, dt = 1.0/240.0, fd_delta = 1e-5, thres_fd = 5e-3)
             @testset "Continuous adjoint with discrete VJP vs finite differences w/ Enzyme MB VJP" test_grad_finite_diff(
                 ContinuousAdjoint(
-                    VJP_method = DiscreteVJP(regressorADBackend = DI.AutoZygote()),
+                    VJP_method = DiscreteVJP(),
                     MB_VJP = ODINN.EnzymeVJP());
                 thres = [3e-3, 1e-8, 3e-3],
-                use_MB = true, mb_fd...) # This test uses Zygote for the differentiation of the laws because Mooncake has to store modules inside the VJPsPrepLaw struct which is not compatible with Enzyme.make_zero
+                use_MB = true, mb_fd...)
             @testset "Continuous adjoint with discrete VJP vs finite differences w/ discrete MB VJP" test_grad_finite_diff(
                 ContinuousAdjoint(VJP_method = DiscreteVJP(), MB_VJP = DiscreteVJP());
                 thres = [3e-3, 1e-8, 3e-3], use_MB = true, mb_fd...)
@@ -170,7 +169,7 @@ ENV["GKSwstype"] = "nul"
                 thres = [3e-3, 1e-8, 3e-3], use_MB = true, temp_bias = 1.0, mb_fd...)
             @testset "Continuous adjoint w/ Enzyme MB VJP and temperature bias" test_grad_finite_diff(
                 ContinuousAdjoint(
-                    VJP_method = DiscreteVJP(regressorADBackend = DI.AutoZygote()),
+                    VJP_method = DiscreteVJP(),
                     MB_VJP = ODINN.EnzymeVJP());
                 thres = [3e-3, 1e-8, 3e-3], use_MB = true, temp_bias = 1.0, mb_fd...)
             # Calibration turns mass_balance into one model per glacier, so this covers the
@@ -215,11 +214,9 @@ ENV["GKSwstype"] = "nul"
             # @testset "Continuous adjoint with continuous VJP vs finite differences" test_grad_finite_diff(ContinuousAdjoint(VJP_method = ContinuousVJP()); thres = [2e-2, 1e-5, 2e-2], loss=LossV())
             # @testset "Continuous adjoint with Enzyme VJP vs finite differences" test_grad_finite_diff(ContinuousAdjoint(VJP_method = ODINN.EnzymeVJP()); thres = [2e-4, 1e-8, 1e-3], loss=LossV())
 
-            # Velocity losses with the automatic adjoint. `batch_loss_iceflow_transient` used
-            # to read θ off the `InversionBinder`, so Zygote dropped the part of the gradient
-            # that flows through the ODE, and the loss value stayed exact. `LossH` cannot catch
-            # this (it never uses θ), so the guard must be a velocity loss: without the fix, the
-            # first two cells below are 14.8x and 1.05x wrong.
+            # Velocity losses with the automatic adjoint. `LossH` cannot catch a missing
+            # direct-θ term (it never uses θ), so velocity losses guard both the ODE path
+            # and the direct velocity-loss path together.
             # Fixed step and a pinned solver: the harness picks a different integrator per
             # adjoint otherwise, and an adaptive step makes the finite difference measure noise.
             sciml_v = (; adaptive = false, dt = 1.0/240.0, solver = Huginn.ROCK2(),
@@ -333,8 +330,8 @@ ENV["GKSwstype"] = "nul"
                     losses = (LossH(), InitialThicknessRegularization(2010.0)), λs = (
                         1.0, 1.0)),
                 train_initial_conditions = true)
-            @testset "IC regularization backward vs Zygote and FD" test_initial_thickness_regularization_backward()
-            @testset "Sliding regularization backward vs Zygote and FD" test_sliding_regularization_backward()
+            @testset "IC regularization backward vs Enzyme and FD" test_initial_thickness_regularization_backward()
+            @testset "Sliding regularization backward vs Enzyme and FD" test_sliding_regularization_backward()
         end
     end
 
@@ -350,7 +347,7 @@ ENV["GKSwstype"] = "nul"
             # With MB in the RHS, abstol = 1e-3 leaves a loss floor of ~1e-4 where BFGS stops
             @testset "Functional inversion w/ MB" inversion_test(use_MB = true,
                 multiprocessing = false, abstol = 1e-5,
-                grad = ContinuousAdjoint(VJP_method = DiscreteVJP(regressorADBackend = DI.AutoZygote())))
+                grad = ContinuousAdjoint(VJP_method = DiscreteVJP()))
             @testset "Functional inversion w/o MB w/ multiprocessing" inversion_test(
                 use_MB = false, multiprocessing = true)
         end

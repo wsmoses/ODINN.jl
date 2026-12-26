@@ -22,10 +22,6 @@ It is defined as a SciMLStructure and it contains the inversion structure and th
 
     The binder is given to `solve` as `p`, and the laws read `container.θ` inside the RHS.
     Anywhere after the solve, take θ (and the simulation) as explicit arguments instead.
-
-    If code that Zygote differentiates reads `container.θ`, the part of the gradient that
-    goes through the ODE is lost, with no error and the same loss value. Only a gradient
-    check with a loss that uses θ (for example a velocity loss) finds it: `LossH` does not.
 """
 mutable struct InversionBinder{FI <: Inversion, CA <: ComponentArray} <: Container
     simulation::FI

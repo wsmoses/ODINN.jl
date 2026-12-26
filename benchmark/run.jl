@@ -27,7 +27,6 @@ params = Parameters(
         test_mode = true,
         rgi_paths = rgi_paths),
     UDE = UDEparameters(
-        sensealg = SciMLSensitivity.ZygoteAdjoint(),
         optim_autoAD = ODINN.NoAD(),
         grad = DiscreteAdjoint(VJP_method = ODINN.EnzymeVJP()),
         optimization_method = "AD+AD",

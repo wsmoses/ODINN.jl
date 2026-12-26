@@ -70,6 +70,30 @@ weight in `lossType.λs`. The final loss is the sum of these weighted contributi
 
   - `F`: The total scalar loss, computed as the sum of weighted individual losses.
 """
+@inline function _sum_multiloss(
+        ::Tuple{}, ::Tuple{},
+        H_pred::Matrix{F}, H_ref, V_ref, Vx_ref, Vy_ref,
+        t::F, glacier_idx::Integer, θ, simulation,
+        normalization::F, Δt
+) where {F <: AbstractFloat}
+    return zero(F)
+end
+@inline function _sum_multiloss(
+        losses::Tuple, λs::Tuple,
+        H_pred::Matrix{F}, H_ref, V_ref, Vx_ref, Vy_ref,
+        t::F, glacier_idx::Integer, θ, simulation,
+        normalization::F, Δt
+) where {F <: AbstractFloat}
+    return first(λs) * loss(
+        first(losses), H_pred, H_ref, V_ref, Vx_ref, Vy_ref,
+        t, glacier_idx, θ, simulation, normalization, Δt
+    ) + _sum_multiloss(
+        Base.tail(losses), Base.tail(λs),
+        H_pred, H_ref, V_ref, Vx_ref, Vy_ref,
+        t, glacier_idx, θ, simulation, normalization, Δt
+    )
+end
+
 function loss(
         lossType::MultiLoss,
         H_pred::Matrix{F},
@@ -82,23 +106,11 @@ function loss(
         normalization::F,
         Δt
 ) where {F <: AbstractFloat}
-    λs = @ignore_derivatives(SVector(lossType.λs...))
-    return sum(ntuple(
-        i -> ( # Map doesn't work with Zygote, this is why we use this ntuple
-            λs[i] * loss( # Combine contribution of each loss
-            lossType.losses[i],
-            H_pred,
-            H_ref,
-            V_ref, Vx_ref, Vy_ref,
-            t,
-            glacier_idx,
-            θ,
-            simulation,
-            normalization,
-            Δt
-        )
-        ),
-        length(lossType.losses)))
+    return _sum_multiloss(
+        lossType.losses, lossType.λs,
+        H_pred, H_ref, V_ref, Vx_ref, Vy_ref,
+        t, glacier_idx, θ, simulation, normalization, Δt
+    )
 end
 
 """

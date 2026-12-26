@@ -116,7 +116,7 @@ function pretraining(
         for i in 1:nepochs
             grads, loss,
             _, tstate = Training.single_train_step!(
-                AutoZygote(), lossfn, (X, Y), tstate
+                AutoEnzyme(), lossfn, (X, Y), tstate
             )
             if i % 100 == 0 || i == 1 || i == nepochs
                 ODINN.@printf "Loss Value after %6d iterations: %.8f\n" i loss

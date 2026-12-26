@@ -29,7 +29,6 @@ function test_MB_VJP(
             rgi_paths = rgi_paths,
             gridScalingFactor = 4),
         UDE = UDEparameters(
-            sensealg = SciMLSensitivity.ZygoteAdjoint(),
             optim_autoAD = ODINN.NoAD(),
             grad = DiscreteAdjoint(VJP_method = VJPMode)),
         solver = Huginn.SolverParameters(step = δt),

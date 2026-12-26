@@ -62,7 +62,7 @@ if GROUP == "Core3MB"
     @testset "MB gradient cases" begin
         @testset "Enzyme MB VJP" test_grad_finite_diff(
             ContinuousAdjoint(
-                VJP_method = DiscreteVJP(regressorADBackend = DI.AutoZygote()),
+                VJP_method = DiscreteVJP(),
                 MB_VJP = ODINN.EnzymeVJP());
             thres = [3e-3, 1e-8, 3e-3], use_MB = true, mb_fd...)
         @testset "discrete MB VJP" test_grad_finite_diff(
@@ -73,7 +73,7 @@ if GROUP == "Core3MB"
             thres = [3e-3, 1e-8, 3e-3], use_MB = true, temp_bias = 1.0, mb_fd...)
         @testset "Enzyme MB VJP w/ temperature bias" test_grad_finite_diff(
             ContinuousAdjoint(
-                VJP_method = DiscreteVJP(regressorADBackend = DI.AutoZygote()),
+                VJP_method = DiscreteVJP(),
                 MB_VJP = ODINN.EnzymeVJP());
             thres = [3e-3, 1e-8, 3e-3], use_MB = true, temp_bias = 1.0, mb_fd...)
         @testset "discrete MB VJP w/ calibrated MB" test_grad_finite_diff(

@@ -99,7 +99,7 @@ nn_model = NeuralNetwork(params)
 #   3. During the adjoint solve, `law_VJP_input` and `law_VJP_θ` use the preparation objects precompiled in `prepare_vjp_law` to automatically differentiate `f!` with [DifferentiationInterface.jl](https://github.com/JuliaDiff/DifferentiationInterface.jl) and obtain the VJPs of the law with respect to the inputs and to the parameters `θ`.
 
 # !!! info
-#     You can change the default AD backend for laws that do not have custom VJPs in the VJP type, for example by setting `VJP_method = DiscreteVJP(regressorADBackend = DI.AutoZygote())` when you define the adjoint method.
+#     You can change the default AD backend for laws that do not have custom VJPs in the VJP type, for example by setting `VJP_method = DiscreteVJP(regressorADBackend = DI.AutoEnzyme(; mode = EnzymeCore.set_runtime_activity(EnzymeCore.Reverse)))` when you define the adjoint method.
 
 # ### User level customization
 # What is user-visible and can be customized?
@@ -149,7 +149,7 @@ f! = let smodel = smodel, min_NN = min_NN, max_NN = max_NN
     function (cache, inp, θ)
         inp = collect(values(inp))
         A = only(ODINN.scale(smodel(inp, θ.A), (min_NN, max_NN)))
-        ODINN.Zygote.@ignore_derivatives cache.value .= A # We ignore this in-place affectation in order to be able to differentiate it with Zygote hereafter
+        cache.value .= A
         return A
     end
 end
@@ -261,8 +261,13 @@ params = Parameters(
 nn_model = NeuralNetwork(params)
 
 prescale_bounds = [(-25.0, 0.0), (0.0, 500.0)]
-prescale = X -> ODINN._ml_model_prescale(X, prescale_bounds)
-postscale = Y -> ODINN._ml_model_postscale(Y, params.physical.maxA)
+maxA = params.physical.maxA
+prescale = let bounds = prescale_bounds
+    X -> ODINN._ml_model_prescale(X, bounds)
+end
+postscale = let maxA = maxA
+    Y -> ODINN._ml_model_postscale(Y, maxA)
+end
 
 archi = nn_model.architecture
 st = nn_model.st
@@ -273,7 +278,7 @@ inputs = (; T = iAvgScalarTemp(), H̄ = iH̄())
 f! = let smodel = smodel, prescale = prescale, postscale = postscale
     function (cache, inp, θ)
         Y = map(h -> ODINN._pred_NN([inp.T, h], smodel, θ.Y, prescale, postscale), inp.H̄)
-        ODINN.Zygote.@ignore_derivatives cache.value .= Y # # We ignore this in-place affectation in order to be able to differentiate it with Zygote hereafter
+        cache.value .= Y
         return Y
     end
 end
@@ -314,8 +319,18 @@ function p_VJP!(cache, vjpsPrepLaw, inputs, θ)
     H_interp = ODINN.create_interpolation(inputs.H̄;
         n_interp_half = simulation.model.trainable_components.target.n_interp_half)
     grads = Vector{Float64}[]
+    ret = ODINN.Enzyme.make_zero(θ)
+    dcache = ODINN.Enzyme.make_zero(cache)
     for h in H_interp
-        ret, = ODINN.Zygote.gradient(_θ -> f!(cache, (; T = inputs.T, H̄ = h), _θ), θ)
+        ODINN.Enzyme.make_zero!(ret)
+        ODINN.Enzyme.make_zero!(dcache)
+        ODINN.Enzyme.autodiff(
+            ODINN.EnzymeCore.set_runtime_activity(ODINN.EnzymeCore.Reverse),
+            ODINN.Enzyme.Const(f!), ODINN.Enzyme.Active,
+            ODINN.Enzyme.Duplicated(cache, dcache),
+            ODINN.Enzyme.Const((; T = inputs.T, H̄ = h)),
+            ODINN.Enzyme.Duplicated(θ, ret)
+        )
         push!(grads, ODINN.ComponentVector2Vector(ret))
     end
     cache.interp_θ = interpolate((H_interp,), grads, Gridded(Linear()))

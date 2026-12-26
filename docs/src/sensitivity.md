@@ -131,11 +131,10 @@ Here, we compile the main considerations and things that need to be taken into a
         b) set the Enzyme mode to turn on runtime activity (e.g. autodiff(set_runtime_activity(Reverse), ...) ). This will maintain correctness, but may slightly reduce performance.
     ```
 
-  - **The [`ODEProblem`](https://docs.sciml.ai/DiffEqDocs/stable/types/ode_types/) is built inside the function that is being differentiated, from the `θ` that is differentiated**, so that the initial condition `u0 = evaluate_H₀(θ, …)` has a derivative (otherwise the gradient of `θ.IC` is zero). We use `remake(iceflow_prob; p=container)` to define a new `ODEProblem` and the solver will use the parameters defined in `container`.
+  - **Initial condition gradients (`u0 = evaluate_H₀(θ, …)`)**: `grad_parallel_loss_iceflow!` builds the [`ODEProblem`](https://docs.sciml.ai/DiffEqDocs/stable/types/ode_types/) from `θ`, calls `remake(iceflow_prob; p=container)` with `InversionBinder`, pulls back `du0` through SciMLSensitivity's ODE adjoint, and differentiates `evaluate_H₀` with Enzyme when `:IC` is present in `θ`.
   - **No closures are used to provide the `Simulation` object to the iceflow equation**. The [SciMLStructures.jl](https://github.com/SciML/SciMLStructures.jl) package has been especially implemented for this use case where one wants to provide both a vector of parameters to optimize, and a complex struct. This struct is designed to store some intermediate results through a cache and simulation parameters that are used to store physical quantities. The documentation provides [an example of how to implement the interface](https://sciml.github.io/SciMLStructures.jl/stable/example/). Special attention should be given to the definition of the `replace` function, which should deepcopy the whole struct and keep its values: with a shared struct Enzyme writes derivatives into the primal values, and with zeroed fields the adjoint runs on an empty glacier.
-  - **At the loss function level, all the operations need to be out-of-place** as [`Zygote.jl`](https://fluxml.ai/Zygote.jl/stable/) is used to differentiate this part of the computational graph. This means for example that one cannot affect the `results` in `simulation` and this has to be done outside of the functions that are called by `Zygote.gradient`. The error raised in case an in-place affectation is done is rather explicit.
-  - Parts of the computational graph are not needed to compute the true gradient and they can be bypassed thanks to the `@ignore_derivatives` macro. This is the case for example of the reference ice thickness.
-  - **The loss must not read `θ` or the simulation from the `InversionBinder`**. The binder is what the solver receives as parameters `p`. If the loss also reads `θ` or the simulation from it, Zygote adds gradient into the binder from two sides and the gradient through the ODE is lost, without any error. Give `θ` and the simulation to the loss as separate arguments.
+  - **At the loss function level**, [`Enzyme.jl`](https://enzymead.github.io/Enzyme.jl/stable/) differentiates the loss with respect to the ODE trajectory `H` and parameters `θ`, while `SciMLSensitivity.jl` propagates sensitivities back through the ODE solve via `sensealg`.
+  - **The loss should take `θ` and `simulation` as explicit arguments** rather than reading them back from the `InversionBinder`, which is solver-facing.
 
 ## Configuring gradient computation via `UDEparameters`
 
@@ -189,16 +188,16 @@ sensealg = BacksolveAdjoint(autojacvec = SciMLSensitivity.EnzymeVJP())
 
 `optim_autoAD` acts as a required signal that tells ODINN which outer differentiation approach is being used. Importantly, ODINN always builds the `OptimizationFunction` internally with `NoAD()` and a custom `grad!` function — `optim_autoAD` is never passed directly to the optimizer machinery. Its role is to validate that the configuration is self-consistent:
 
-  - `Optimization.AutoZygote()` **must** be used with `SciMLSensitivityAdjoint()`. ODINN enforces this with an assertion at runtime. Internally, the custom `grad!` calls `Zygote.gradient` on the loss, which differentiates through the `solve(...)` call; SciMLSensitivity intercepts the ODE adjoint via the `sensealg`. This allows us to handle the differentiation within each process with multiprocessing properly.
+  - `Optimization.AutoEnzyme()` **must** be used with `SciMLSensitivityAdjoint()` (the default in `UDEparameters`). ODINN enforces this with an assertion at runtime. Internally, the custom `grad!` differentiates the loss (and initial condition filter) with Enzyme and propagates sensitivities through the ODE via SciMLSensitivity's `sensealg`. This allows us to handle the differentiation within each process with multiprocessing properly.
   - `optim_autoAD` is **ignored** when using `ContinuousAdjoint` or `DiscreteAdjoint` — any value is accepted. `ODINN.NoAD()` is conventional here since the custom `grad!` calls `SIA2D_grad!` directly without any outer AD.
 
 ### Inner VJP for the manual adjoints
 
 When using `ContinuousAdjoint` or `DiscreteAdjoint`, the `VJP_method` field inside those structs controls how the Jacobian of each law is evaluated during the backward pass. The available options are `AbstractVJPMethod` subtypes:
 
-  - `DiscreteVJP(regressorADBackend = DI.AutoMooncake())` (default): Manual pullback implementation, with an AD backend for the regressor VJPs when the user doesn't provide how to compute them.
+  - `DiscreteVJP(regressorADBackend = DI.AutoEnzyme(; mode = EnzymeCore.set_runtime_activity(EnzymeCore.Reverse)))` (default): Manual pullback implementation, with an AD backend for the regressor VJPs when the user doesn't provide how to compute them.
   - `EnzymeVJP()`: Differentiates the entire `SIA2D` RHS via Enzyme (including all laws). The regressor VJPs are therefore handled by Enzyme directly rather than by a separate AD backend or user-provided pullback.
-  - `ContinuousVJP(regressorADBackend = DI.AutoMooncake())`: Uses the continuous spatial formula for the SIA diffusion operator before discretization.
+  - `ContinuousVJP(regressorADBackend = DI.AutoEnzyme(; mode = EnzymeCore.set_runtime_activity(EnzymeCore.Reverse)))`: Uses the continuous spatial formula for the SIA diffusion operator before discretization.
   - `NoVJP()`: Skips the contribution of a given term entirely (e.g. when the mass balance VJP should not be back-propagated).
 
 ### Quick-reference configuration examples
@@ -206,12 +205,12 @@ When using `ContinuousAdjoint` or `DiscreteAdjoint`, the `VJP_method` field insi
 **Using the automatic SciMLSensitivity adjoint:**
 
 ```julia
-# optim_autoAD = AutoZygote() is required — ODINN asserts this at runtime.
-# Zygote differentiates through the loss; SciMLSensitivity handles the ODE adjoint via sensealg.
+# optim_autoAD = AutoEnzyme() is the default (and required for SciMLSensitivityAdjoint).
+# Enzyme differentiates through the loss; SciMLSensitivity handles the ODE adjoint via sensealg.
 UDE = UDEparameters(
     grad = SciMLSensitivityAdjoint(),
     sensealg = InterpolatingAdjoint(autojacvec = SciMLSensitivity.EnzymeVJP()),
-    optim_autoAD = Optimization.AutoZygote()
+    optim_autoAD = Optimization.AutoEnzyme()
 )
 ```
 

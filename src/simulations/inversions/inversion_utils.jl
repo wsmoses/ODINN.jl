@@ -150,7 +150,7 @@ function train_UDE!(
     end
 
     if isa(simulation.parameters.UDE.grad, SciMLSensitivityAdjoint)
-        @assert simulation.parameters.UDE.optim_autoAD == Optimization.AutoZygote() "For the moment only Zygote is supported for the differentiation of the loss function but params.UDE.optim_autoAD = $(simulation.parameters.UDE.optim_autoAD)."
+        @assert simulation.parameters.UDE.optim_autoAD isa Optimization.AutoEnzyme "For the moment only Enzyme is supported for the differentiation of the loss function but params.UDE.optim_autoAD = $(simulation.parameters.UDE.optim_autoAD)."
     else
         @info "Optimizing with custom $(typeof(simulation.parameters.UDE.grad)) method"
     end
@@ -233,7 +233,7 @@ function train_UDE!(
     loss_function(_θ, simulation_loader) = loss_iceflow_transient(_θ, simulation_loader[1], pmap)
 
     if isa(simulation.parameters.UDE.grad, SciMLSensitivityAdjoint)
-        @assert simulation.parameters.UDE.optim_autoAD == Optimization.AutoZygote() "For the moment only Zygote is supported for the differentiation of the loss function but params.UDE.optim_autoAD = $(simulation.parameters.UDE.optim_autoAD)."
+        @assert simulation.parameters.UDE.optim_autoAD isa Optimization.AutoEnzyme "For the moment only Enzyme is supported for the differentiation of the loss function but params.UDE.optim_autoAD = $(simulation.parameters.UDE.optim_autoAD)."
     else
         @info "Optimizing with custom $(typeof(simulation.parameters.UDE.grad)) method"
     end
@@ -425,22 +425,229 @@ end
     grad_parallel_loss_iceflow!(θ, simulation::Inversion, glacier_idx::Integer)
 
 Compute the gradient with respect to θ for a particular glacier and return the computed gradient.
-This function defines the iceflow problem and then calls Zygote to differentiate `batch_loss_iceflow_transient` with respect to θ.
-It uses the SciMLSensitivity implementation under the hood to compute the adjoint of the ODE.
-
-The iceflow problem is built inside the differentiated region, from the θ that is
-differentiated, so that `u0` (the initial condition) gets a gradient. `u0` must come from
-this θ and not from `container.θ`, otherwise the gradient of `θ.C` is zero.
+This function solves the iceflow problem via SciMLSensitivity's adjoint interface and uses
+Enzyme to differentiate the loss (and initial condition filter, when `θ` contains `:IC`)
+with respect to the ODE trajectory and parameters `θ`.
 """
+function _evaluate_H₀_dot(θ, du0, glacier, filter, glacier_idx)
+    H₀ = evaluate_H₀(θ, glacier, filter, glacier_idx)
+    return sum(H₀ .* du0)
+end
+
+function _iceflow_tstops(simulation::Inversion, glacier_idx::Integer, tspan)
+    params = simulation.parameters
+    glacier = simulation.glaciers[glacier_idx]
+    tstops = Huginn.define_callback_steps(tspan, params.solver.step)
+    # Merge time steps controlled by `step` with the user provided time steps
+    tstops = unique(vcat(tstops, params.solver.tstops))
+    tstopsIceThickness = tdata(glacier.thicknessData)
+    tstopsVelocity = tdata(glacier.velocityData, params.simulation.mapping)
+    tstopsDiscreteLoss = unique(discreteLossSteps(params.UDE.empirical_loss_function, tspan))
+    tstopsAggregatedLoss = unique(discretePostIntegralLossSteps(
+        params.UDE.empirical_loss_function, simulation, glacier_idx))
+    tstops = sort(unique(vcat(tstops, tstopsIceThickness, tstopsVelocity,
+        tstopsDiscreteLoss, tstopsAggregatedLoss)))
+    # Observation times can fall outside the simulated window, and the solver never reaches
+    # them. `create_results` looks every tstop up in `solution.t` and indexes with the
+    # result, so keeping an unreachable one makes it index with `nothing`.
+    return filter(t -> tspan[1] <= t <= tspan[2], tstops)
+end
+
+function _prepare_transient_loss(simulation::Inversion, glacier_idx::Integer, t, H)
+    loss_function = simulation.parameters.UDE.empirical_loss_function
+    glacier = simulation.glaciers[glacier_idx]
+
+    if loss_uses_velocity(loss_function)
+        @assert !isnothing(glacier.velocityData) "Using $(typeof(loss_function)) but no velocityData in the glacier $(glacier.rgi_id)"
+        @assert length(glacier.velocityData.date) > 0 "Using $(typeof(loss_function)) but no reference velocity in the results"
+    end
+
+    # Discretization for the ice thickness loss term
+    tH_ref = tdata(glacier.thicknessData)
+    useThickness = length(tH_ref) > 0
+    H_ref = useThickness ? glacier.thicknessData.H : nothing
+
+    # Discretization for the surface velocity loss term
+    tV_ref = tdata(glacier.velocityData, simulation.parameters.simulation.mapping)
+    useVelocity = length(tV_ref) > 0
+    Vabs_ref = useVelocity ? glacier.velocityData.vabs : nothing
+    Vx_ref = useVelocity ? glacier.velocityData.vx : nothing
+    Vy_ref = useVelocity ? glacier.velocityData.vy : nothing
+
+    # Weight of each observation, provided to the loss as a named tuple with one vector per term
+    Δt_HV = observation_weights(
+        loss_function, tH_ref, tV_ref, glacier_tspan(simulation, glacier_idx))
+
+    if useThickness
+        @assert size(H[begin]) == size(H_ref[begin]) "Size of reference and prediction datasets do not match."
+    end
+    if useVelocity
+        @assert size(H[begin]) == size(Vabs_ref[begin]) "Size of reference and prediction datasets do not match."
+    end
+
+    idxH = [findfirst(==(tj), tH_ref) for tj in t]
+    idxV = [findfirst(==(tj), tV_ref) for tj in t]
+    normalization = prod(size(H[begin])) * 1.0
+
+    return loss_function, H_ref, Vabs_ref, Vx_ref, Vy_ref, idxH, idxV, Δt_HV, normalization
+end
+
+function _transient_loss_value(
+        H, θ, simulation::Inversion, glacier_idx::Integer, t,
+        loss_function, H_ref, Vabs_ref, Vx_ref, Vy_ref,
+        idxH, idxV, Δt_HV, normalization
+)
+    total = zero(eltype(H[begin]))
+    for τ in eachindex(H)
+        iH = idxH[τ]
+        iV = idxV[τ]
+        Δtj = (;
+            H = isnothing(iH) ? 0.0 : Δt_HV.H[iH],
+            V = isnothing(iV) ? 0.0 : Δt_HV.V[iV]
+        )
+        # Split on (iH, iV) presence so every `loss` call is concretely typed for Enzyme.
+        if isnothing(iH) && isnothing(iV)
+            total += loss(
+                loss_function, H[τ], nothing, nothing, nothing, nothing,
+                t[τ], glacier_idx, θ, simulation, normalization, Δtj)
+        elseif !isnothing(iH) && isnothing(iV)
+            total += loss(
+                loss_function, H[τ], H_ref[iH], nothing, nothing, nothing,
+                t[τ], glacier_idx, θ, simulation, normalization, Δtj)
+        elseif isnothing(iH) && !isnothing(iV)
+            total += loss(
+                loss_function, H[τ], nothing, Vabs_ref[iV], Vx_ref[iV], Vy_ref[iV],
+                t[τ], glacier_idx, θ, simulation, normalization, Δtj)
+        else
+            total += loss(
+                loss_function, H[τ], H_ref[iH], Vabs_ref[iV], Vx_ref[iV], Vy_ref[iV],
+                t[τ], glacier_idx, θ, simulation, normalization, Δtj)
+        end
+    end
+    total += time_aggregated_loss(
+        loss_function, H, nothing, nothing, nothing, nothing, t,
+        glacier_idx, θ, simulation, normalization, (;))
+    return total
+end
+
+function _iceflow_solve_config(simulation::Inversion, iceflow_prob::ODEProblem, cb, tstops)
+    params = simulation.parameters
+    solver_tstops, saveat = Huginn.MB_solver_stops(simulation, tstops)
+    # `dt` only when stepping is fixed: in adaptive mode supplying one overrides the solver's
+    # own initial step, and supplying zero aborts the solve.
+    step_kw = params.solver.adaptive ? NamedTuple() : (; dt = params.solver.dt)
+    alg = params.solver.supply_eigen_est ?
+          Huginn.with_eigen_est(params.solver.solver, simulation) :
+          params.solver.solver
+    abstol = params.solver.scale_abstol ?
+             Huginn.effective_abstol(params.solver.abstol, iceflow_prob.tspan;
+        verbose = false) : params.solver.abstol
+    solve_kwargs = (;
+        callback = cb,
+        reltol = params.solver.reltol,
+        abstol = abstol,
+        adaptive = params.solver.adaptive,
+        saveat = saveat,
+        progress = false,
+        maxiters = params.solver.maxiters,
+        tstops = solver_tstops,
+        step_kw...
+    )
+    return alg, solve_kwargs
+end
+
 function grad_parallel_loss_iceflow!(θ, simulation::Inversion, glacier_idx::Integer)
-    ret, = Zygote.gradient(
-        _θ -> batch_loss_iceflow_transient(
-            _θ,
-            InversionBinder(simulation, _θ),
-            glacier_idx,
-            define_iceflow_prob(_θ, simulation, glacier_idx)
-        )[1], θ)
-    return ret
+    params = simulation.parameters
+    glacier = simulation.glaciers[glacier_idx]
+    tspan = glacier_tspan(params, glacier)
+
+    iceflow_prob = define_iceflow_prob(θ, simulation, glacier_idx)
+    container = InversionBinder(simulation, θ)
+    simulation.cache = init_cache(simulation.model, simulation, glacier_idx, θ)
+    simulation.model.trainable_components.θ = θ
+
+    tstops = _iceflow_tstops(simulation, glacier_idx, tspan)
+    cb_iceflow = Huginn.build_callback(
+        simulation.model.iceflow,
+        simulation.cache.iceflow,
+        simulation.cache.iceflow.glacier_idx,
+        θ,
+        tspan
+    )
+    cb = CallbackSet(cb_iceflow)
+    alg, solve_kwargs = _iceflow_solve_config(simulation, iceflow_prob, cb, tstops)
+
+    iceflow_prob_remake = remake(iceflow_prob; p = container)
+    iceflow_sol,
+    backpass = SciMLSensitivity.DiffEqBase._solve_adjoint(
+        iceflow_prob_remake,
+        params.UDE.sensealg,
+        iceflow_prob_remake.u0,
+        container,
+        SciMLBase.EnzymeOriginator(),
+        alg;
+        solve_kwargs...
+    )
+    iceflow_sol.retcode == ReturnCode.Success ||
+        throw(IceflowSolverFailure(iceflow_sol.retcode))
+
+    solStepIndices = Sleipnir.indFromT(tspan, tstops, iceflow_sol.t)
+    t = iceflow_sol.t[solStepIndices]
+    H = iceflow_sol.u[solStepIndices]
+    loss_function, H_ref, Vabs_ref, Vx_ref, Vy_ref,
+    idxH, idxV, Δt_HV,
+    normalization = _prepare_transient_loss(
+        simulation, glacier_idx, t, H)
+
+    dH = Enzyme.make_zero(H)
+    dθ = Enzyme.make_zero(θ)
+    v_vjp_queue = Any[]
+    prev_queue = get(task_local_storage(), _DEFERRED_V_VJP_KEY, nothing)
+    task_local_storage(_DEFERRED_V_VJP_KEY, v_vjp_queue)
+    try
+        Enzyme.autodiff(
+            EnzymeCore.set_runtime_activity(EnzymeCore.Reverse),
+            Const(_transient_loss_value), Active,
+            Duplicated(H, dH),
+            Duplicated(θ, dθ),
+            Const(simulation),
+            Const(glacier_idx),
+            Const(t),
+            Const(loss_function),
+            Const(H_ref), Const(Vabs_ref), Const(Vx_ref), Const(Vy_ref),
+            Const(idxH), Const(idxV), Const(Δt_HV), Const(normalization)
+        )
+    finally
+        task_local_storage(_DEFERRED_V_VJP_KEY, prev_queue)
+    end
+    _flush_deferred_V_from_H_vjps!(v_vjp_queue)
+
+    dsol = Enzyme.make_zero(iceflow_sol)
+    for (k, idx) in enumerate(solStepIndices)
+        dsol.u[idx] .+= dH[k]
+    end
+    dargs = backpass(dsol)
+    du0 = dargs[4]
+    dp = dargs[5]
+
+    dp_val = dp isa NamedTuple ? dp.θ : dp
+    if dp_val isa AbstractArray
+        vec(dθ) .+= vec(dp_val)
+    end
+
+    if haskey(θ, :IC) && du0 isa AbstractArray
+        Enzyme.autodiff(
+            EnzymeCore.set_runtime_activity(EnzymeCore.Reverse),
+            Const(_evaluate_H₀_dot), Active,
+            Duplicated(θ, dθ),
+            Const(du0),
+            Const(glacier),
+            Const(params.UDE.initial_condition_filter),
+            Const(glacier_idx)
+        )
+    end
+
+    return dθ
 end
 
 """
@@ -488,81 +695,18 @@ function batch_loss_iceflow_transient(
         iceflow_prob::ODEProblem
 )
     result = _batch_iceflow_UDE(container, glacier_idx, iceflow_prob)
-
-    # Take the simulation off the binder once, untracked: reading it from `container` in the
-    # loss gives a wrong gradient (see the `InversionBinder` docstring)
-    simulation = @ignore_derivatives container.simulation
-
-    loss_function = simulation.parameters.UDE.empirical_loss_function
-
-    glacier = simulation.glaciers[glacier_idx]
+    simulation = container.simulation
     t = result.t
     H = result.H
-
-    if loss_uses_velocity(loss_function)
-        @assert !isnothing(glacier.velocityData) "Using $(typeof(loss_function)) but no velocityData in the glacier $(glacier.rgi_id)"
-        @assert length(glacier.velocityData.date) > 0 "Using $(typeof(loss_function)) but no reference velocity in the results"
-    end
-
-    # Discretization for the ice thickness loss term
-    tH_ref = tdata(glacier.thicknessData) # If thicknessData is nothing, then tH_ref is an empty vector
-    useThickness = length(tH_ref)>0
-    H_ref = useThickness ? glacier.thicknessData.H : nothing
-
-    # Discretization for the surface velocity loss term
-    tV_ref = tdata(glacier.velocityData, simulation.parameters.simulation.mapping) # If velocityData is nothing, then tV_ref is an empty vector
-    useVelocity = length(tV_ref)>0
-    Vabs_ref = useVelocity ? glacier.velocityData.vabs : nothing
-    Vx_ref = useVelocity ? glacier.velocityData.vx : nothing
-    Vy_ref = useVelocity ? glacier.velocityData.vy : nothing
-
-    # Weight of each observation, provided to the loss as a named tuple with one vector per term
-    Δt_HV = @ignore_derivatives observation_weights(
-        loss_function, tH_ref, tV_ref, glacier_tspan(simulation, glacier_idx))
-
-    if useThickness
-        @assert size(H[begin]) == size(H_ref[begin]) "Size of reference and prediction datasets do not match."
-    end
-    if useVelocity
-        @assert size(H[begin]) == size(Vabs_ref[begin]) "Size of reference and prediction datasets do not match."
-    end
-
-    β = 2.0
-    losses = map(1:length(H)) do τ
-        normalization = 1.0
-        # normalization = std(H_ref[τ][H_ref[τ] .> 0.0])^β
-
-        tj = t[τ]
-        indThickness = findfirst(==(tj), tH_ref)
-        indVelocity = findfirst(==(tj), tV_ref)
-
-        # Ignore these parts of the computational graph, otherwise AD fails
-        Hr = @ignore_derivatives(isnothing(indThickness) ? nothing : H_ref[indThickness])
-        Vr = @ignore_derivatives(isnothing(indVelocity) ? nothing : Vabs_ref[indVelocity])
-        Vxr = @ignore_derivatives(isnothing(indVelocity) ? nothing : Vx_ref[indVelocity])
-        Vyr = @ignore_derivatives(isnothing(indVelocity) ? nothing : Vy_ref[indVelocity])
-        Δtj = @ignore_derivatives((;
-            H = isnothing(indThickness) ? 0.0 : Δt_HV.H[indThickness],
-            V = isnothing(indVelocity) ? 0.0 : Δt_HV.V[indVelocity]
-        ))
-
-        loss(
-            loss_function,
-            H[τ],
-            Hr,
-            Vr, Vxr, Vyr,
-            t[τ],
-            glacier_idx,
-            θ,
-            simulation,
-            prod(size(H[τ]))*normalization,
-            Δtj
-        )
-    end
-    time_aggregated_losses = time_aggregated_loss(
-        loss_function, H, nothing, nothing, nothing, nothing, t,
-        glacier_idx, θ, simulation, prod(size(H[begin]))*1.0, (;))
-    return sum(losses) + time_aggregated_losses, result
+    loss_function, H_ref, Vabs_ref, Vx_ref, Vy_ref,
+    idxH, idxV, Δt_HV,
+    normalization = _prepare_transient_loss(
+        simulation, glacier_idx, t, H)
+    total = _transient_loss_value(
+        H, θ, simulation, glacier_idx, t,
+        loss_function, H_ref, Vabs_ref, Vx_ref, Vy_ref,
+        idxH, idxV, Δt_HV, normalization)
+    return total, result
 end
 
 """
@@ -583,30 +727,13 @@ function _batch_iceflow_UDE(
 )
     params = container.simulation.parameters
     glacier = container.simulation.glaciers[glacier_idx]
-    step = params.solver.step
-    step_MB = params.simulation.step_MB
 
     container.simulation.cache = init_cache(
         container.simulation.model, container.simulation, glacier_idx, container.θ)
     container.simulation.model.trainable_components.θ = container.θ
 
     tspan = glacier_tspan(params, glacier)
-
-    # Define tstops. `define_callback_steps` mutates an array when the window is not a whole
-    # number of steps, and the stops do not depend on `θ`
-    tstops = @ignore_derivatives Huginn.define_callback_steps(tspan, step)
-    tstops = unique(vcat(tstops, params.solver.tstops)) # Merge time steps controlled by `step` with the user provided time steps
-    tstopsIceThickness = tdata(glacier.thicknessData)
-    tstopsVelocity = tdata(glacier.velocityData, params.simulation.mapping)
-    tstopsDiscreteLoss = unique(discreteLossSteps(params.UDE.empirical_loss_function, tspan))
-    tstopsAggregatedLoss = unique(discretePostIntegralLossSteps(
-        params.UDE.empirical_loss_function, container.simulation, glacier_idx))
-    tstops = sort(unique(vcat(tstops, tstopsIceThickness, tstopsVelocity,
-        tstopsDiscreteLoss, tstopsAggregatedLoss)))
-    # Observation times can fall outside the simulated window, and the solver never reaches
-    # them. `create_results` looks every tstop up in `solution.t` and indexes with the
-    # result, so keeping an unreachable one makes it index with `nothing`.
-    tstops = filter(t -> tspan[1] <= t <= tspan[2], tstops)
+    tstops = _iceflow_tstops(container.simulation, glacier_idx, tspan)
 
     # Create iceflow law callback
     cb_iceflow = Huginn.build_callback(
@@ -625,11 +752,7 @@ function _batch_iceflow_UDE(
 
     # Compute simulation results
     # No need to generate the velocities since this is automatically computed directly inside the loss function when needed
-    # Diagnostics only, and it writes into the mass balance cache, so keep it out of the
-    # differentiated region
-    MB,
-    t_MB = Zygote.@ignore_derivatives Huginn.MB_diagnostics(
-        container.simulation, iceflow_sol)
+    MB, t_MB = Huginn.MB_diagnostics(container.simulation, iceflow_sol)
     return Sleipnir.create_results(
         container.simulation, glacier_idx, iceflow_sol, tstops;
         MB = MB,
@@ -654,36 +777,15 @@ function simulate_iceflow_UDE!(
         iceflow_prob::ODEProblem,
         tstops
 )
-    params = container.simulation.parameters
-    # The stops do not depend on `θ`, and a window that is not a whole number of `step_MB`
-    # makes them mutate an array
-    solver_tstops,
-    saveat = @ignore_derivatives Huginn.MB_solver_stops(
-        container.simulation, tstops)
-    # `dt` only when stepping is fixed: in adaptive mode supplying one overrides the solver's
-    # own initial step, and supplying zero aborts the solve.
-    step_kw = params.solver.adaptive ? NamedTuple() : (; dt = params.solver.dt)
-    # `u0` already carries a derivative: the problem is built from the differentiated θ by the
-    # caller, so only `p` is swapped here. Do not rebuild `u0` from `container.θ` — see
-    # `grad_parallel_loss_iceflow!`.
+    alg,
+    solve_kwargs = _iceflow_solve_config(
+        container.simulation, iceflow_prob, cb, tstops)
     iceflow_prob_remake = remake(iceflow_prob; p = container)
     iceflow_sol = solve(
         iceflow_prob_remake,
-        params.solver.supply_eigen_est ?
-        Huginn.with_eigen_est(params.solver.solver, container.simulation) :
-        params.solver.solver;
-        callback = cb,
-        sensealg = params.UDE.sensealg,
-        reltol = params.solver.reltol,
-        abstol = params.solver.scale_abstol ?
-                 Huginn.effective_abstol(params.solver.abstol, iceflow_prob.tspan;
-            verbose = false) : params.solver.abstol,
-        adaptive = params.solver.adaptive,
-        saveat = saveat,
-        progress = false,
-        maxiters = params.solver.maxiters,
-        tstops = solver_tstops,
-        step_kw...
+        alg;
+        sensealg = container.simulation.parameters.UDE.sensealg,
+        solve_kwargs...
     )
     iceflow_sol.retcode == ReturnCode.Success ||
         throw(IceflowSolverFailure(iceflow_sol.retcode))
@@ -699,10 +801,7 @@ end
     )
 
 Given a `simulation` struct and a `glacier_idx`, build the iceflow problem that has to be solved in the ODE solver.
-In practice, the returned iceflow problem is used inside `simulate_iceflow_UDE!` through `remake`.
-
-It is called inside the differentiated region, so that `u0 = evaluate_H₀(θ, …)` has a
-derivative and the initial condition can be trained.
+In practice, the returned iceflow problem is used inside `simulate_iceflow_UDE!` and `grad_parallel_loss_iceflow!` through `remake`.
 """
 function define_iceflow_prob(
         θ,
@@ -720,9 +819,8 @@ function define_iceflow_prob(
         )
         @assert size(H₀) == size(simulation.glaciers[glacier_idx].H₀)
         # An abstract eltype of `u0` fails far from here (see `σ_zang`), so check it once
-        u0_ok = Zygote.@ignore_derivatives isconcretetype(eltype(H₀)) &&
-                                           eltype(H₀) <: AbstractFloat
-        Zygote.@ignore_derivatives @assert u0_ok "evaluate_H₀ returned eltype $(eltype(H₀)) for glacier $(glacier_idx); u0 must be a concrete float array. Check `initial_condition_filter = $(simulation.parameters.UDE.initial_condition_filter)` for branches that disagree on their return type."
+        u0_ok = isconcretetype(eltype(H₀)) && eltype(H₀) <: AbstractFloat
+        @assert u0_ok "evaluate_H₀ returned eltype $(eltype(H₀)) for glacier $(glacier_idx); u0 must be a concrete float array. Check `initial_condition_filter = $(simulation.parameters.UDE.initial_condition_filter)` for branches that disagree on their return type."
 
     else
         H₀ = simulation.glaciers[glacier_idx].H₀

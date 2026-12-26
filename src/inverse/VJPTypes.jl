@@ -24,13 +24,15 @@ This implements the pullback function for the function to differentiate.
 # Constructor
 
   - The default constructor allows specifying the backend via the `regressorADBackend`
-    keyword argument, defaulting to `DI.AutoMooncake()`.
+    keyword argument, defaulting to
+    `DI.AutoEnzyme(; mode = EnzymeCore.set_runtime_activity(EnzymeCore.Reverse))`.
 """
 struct DiscreteVJP{ADTYPE <: DI.AbstractADType} <: AbstractVJPMethod
     regressorADBackend::ADTYPE
 
     function DiscreteVJP(;
-            regressorADBackend = DI.AutoMooncake(),
+            regressorADBackend = DI.AutoEnzyme(;
+            mode = EnzymeCore.set_runtime_activity(EnzymeCore.Reverse)),
     )
         new{typeof(regressorADBackend)}(regressorADBackend)
     end
@@ -52,13 +54,15 @@ formula of the forward PDE.
 # Constructor
 
   - The default constructor allows specifying the backend via the `regressorADBackend`
-    keyword argument, defaulting to `DI.AutoMooncake()`.
+    keyword argument, defaulting to
+    `DI.AutoEnzyme(; mode = EnzymeCore.set_runtime_activity(EnzymeCore.Reverse))`.
 """
 struct ContinuousVJP{ADTYPE <: DI.AbstractADType} <: AbstractVJPMethod
     regressorADBackend::ADTYPE
 
     function ContinuousVJP(;
-            regressorADBackend = DI.AutoMooncake(),
+            regressorADBackend = DI.AutoEnzyme(;
+            mode = EnzymeCore.set_runtime_activity(EnzymeCore.Reverse)),
     )
         new{typeof(regressorADBackend)}(regressorADBackend)
     end

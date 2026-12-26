@@ -27,7 +27,6 @@ function grad_free_test(; use_MB::Bool = false)
             minA = 8e-21,
             maxA = 8e-18),
         UDE = UDEparameters(
-            sensealg = SciMLSensitivity.ZygoteAdjoint(),
             optim_autoAD = ODINN.NoAD(),
             grad = DummyAdjoint(),
             optimization_method = "AD+AD",
